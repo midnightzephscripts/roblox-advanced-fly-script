@@ -1,0 +1,1451 @@
+--[[
+	SKYBORNE · Flight Hub
+	LocalScript  →  StarterPlayer > StarterPlayerScripts
+
+	• Client-side flight (works with FilteringEnabled: you own your character's physics, so it replicates)
+	• Omnidirectional: move toward wherever the camera looks, strafe, rise, dive, boost, dash, barrel roll
+	• Draggable + toggleable hub GUI (orb = open/close, header = drag)
+	• Custom animation blending (fill ANIMATION_IDS below). Works without them too (procedural tilt only).
+
+	Keys:  F fly · H hub · Space up · Ctrl/C down · Shift boost · E dash · R barrel roll
+	Pad :  Y fly · A up · B down · R2 boost
+	Touch: buttons on the right edge
+]]
+
+--// SERVICES ---------------------------------------------------------------------------------
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local GuiService = game:GetService("GuiService")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+--// CONFIG -----------------------------------------------------------------------------------
+-- Paste your uploaded animation IDs here (number, "123456", or "rbxassetid://123456").
+-- Leave 0 / "" to skip an animation. Clips auto-retry on load (5 attempts with backoff), so
+-- they come up even in slow-loading games; anything that can't play is skipped gracefully.
+-- Note: Roblox only lets an animation play in games owned by its uploader (user or group).
+-- R6 and R15 sets: the script picks the right one automatically from the character's rig type.
+-- All movement directions share the Forward animation; the procedural body tilt/lean conveys direction.
+local ANIMATION_IDS = {
+	R6 = {
+		Idle     = 91303431640862, -- hover loop
+		Forward  = 139718355125629, -- shared by every movement direction
+		Boost    = 121612330718559, -- blended over Forward while boosting
+		Takeoff  = 127121194865582, -- plays once when flight starts
+		Land     = 74047314697830, -- plays once when you land
+	},
+	R15 = {
+		Idle     = 116499370947930, -- hover loop
+		Forward  = 96155171241807, -- shared by every movement direction
+		Boost    = 115330589425178,
+		Takeoff  = 126241838415600,
+		Land     = 87773794233474,
+	},
+}
+
+local KEYS = {
+	Flight = Enum.KeyCode.F,
+	Gui    = Enum.KeyCode.H,
+	Dash   = Enum.KeyCode.E,
+	Roll   = Enum.KeyCode.R,
+	Up     = { Enum.KeyCode.Space },
+	Down   = { Enum.KeyCode.LeftControl, Enum.KeyCode.C },
+	Boost  = { Enum.KeyCode.LeftShift },
+}
+
+local DEFAULTS = {
+	Speed = 70, BoostMult = 2.6, Smoothing = 7, Lean = 20,
+	Trail = true, SpeedLines = true, SpeedFov = true, Hover = true, AutoLand = true, FX = true,
+	Noclip = false, InfJump = false,
+}
+
+local TRAIL_PALETTES = {
+	{ name = "Cyan",    a = Color3.fromRGB(0, 229, 255),   b = Color3.fromRGB(80, 120, 255) },
+	{ name = "Violet",  a = Color3.fromRGB(190, 130, 255), b = Color3.fromRGB(110, 60, 255) },
+	{ name = "Sunset",  a = Color3.fromRGB(255, 180, 60),  b = Color3.fromRGB(255, 60, 150) },
+	{ name = "Mint",    a = Color3.fromRGB(130, 255, 195), b = Color3.fromRGB(0, 190, 150) },
+	{ name = "Ember",   a = Color3.fromRGB(255, 240, 120), b = Color3.fromRGB(255, 80, 40) },
+	{ name = "Rainbow", rainbow = true },
+}
+
+local C = {
+	bg = Color3.fromRGB(12, 14, 26),
+	card = Color3.fromRGB(22, 26, 44),
+	card2 = Color3.fromRGB(32, 38, 62),
+	text = Color3.fromRGB(235, 240, 255),
+	sub = Color3.fromRGB(150, 160, 195),
+	cyan = Color3.fromRGB(0, 229, 255),
+	violet = Color3.fromRGB(139, 92, 246),
+	pink = Color3.fromRGB(255, 77, 166),
+	off = Color3.fromRGB(58, 64, 94),
+}
+
+local PANEL_W, PANEL_H = 330, 540
+
+--// STATE ------------------------------------------------------------------------------------
+local settings = table.clone(DEFAULTS)
+local overrides = { WalkSpeed = false, JumpPower = false }
+
+local char, hum, root, animator
+local flying = false
+local vel = Vector3.zero
+local animVec = Vector3.zero
+local boostBlend = 0
+local touchUp, touchDown, touchBoost = false, false, false
+local lastFlat = Vector3.new(0, 0, -1)
+local rolling, rollT, rollDir, rollExtra = false, 0, 1, 0
+local lastDash = 0
+local fovOffset = 0
+local baseFOV = (Workspace.CurrentCamera and Workspace.CurrentCamera.FieldOfView) or 70
+local paletteIndex = 1
+
+local lv, align, att
+local trailObjs = {}
+local windEmitter
+local tracks = {}
+local noclipCache = {}
+
+local reducedMotion = false
+pcall(function() reducedMotion = GuiService.ReducedMotionEnabled end)
+
+-- forward declarations
+local startFlight, stopFlight, toggleFlight, doDash, doRoll, toast, setFlyUI, setPanelOpen, applyTrailColor
+
+--// HELPERS ----------------------------------------------------------------------------------
+local TWEEN_FAST = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local TWEEN_MED = TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+
+local function normalizeId(id)
+	if type(id) == "number" then
+		return id > 0 and ("rbxassetid://" .. id) or nil
+	elseif type(id) == "string" and id ~= "" then
+		if tonumber(id) then return "rbxassetid://" .. id end
+		return id
+	end
+	return nil
+end
+
+local function anyKeyDown(list)
+	for _, k in ipairs(list) do
+		if UserInputService:IsKeyDown(k) then return true end
+	end
+	return false
+end
+
+local function padRaycastParams()
+	local p = RaycastParams.new()
+	p.FilterType = Enum.RaycastFilterType.Exclude
+	p.FilterDescendantsInstances = { char }
+	return p
+end
+
+local function groundDistance()
+	if not root then return math.huge end
+	local res = Workspace:Raycast(root.Position, Vector3.new(0, -80, 0), padRaycastParams())
+	return res and (root.Position.Y - res.Position.Y) or math.huge
+end
+
+--// ANIMATIONS -------------------------------------------------------------------------------
+local ONE_SHOT = { Takeoff = true, Land = true }
+
+local function loadAnimations()
+	for _, t in pairs(tracks) do pcall(function() t:Stop(0) end) end
+	table.clear(tracks)
+	if not animator then return end
+	local set = (hum and hum.RigType == Enum.HumanoidRigType.R15) and ANIMATION_IDS.R15 or ANIMATION_IDS.R6
+	-- force-load: retry each clip with backoff so animations come up no matter
+	-- how slowly the character, Animator, or asset replicates in this game
+	local pending = {}
+	for name, raw in pairs(set) do
+		local id = normalizeId(raw)
+		if id then pending[name] = id end
+	end
+	for attempt = 1, 5 do
+		for name, id in pairs(pending) do
+			local anim = Instance.new("Animation")
+			anim.Name = "Fly_" .. name
+			anim.AnimationId = id
+			local ok, track = pcall(function() return animator:LoadAnimation(anim) end)
+			if ok and track then
+				track.Looped = not ONE_SHOT[name]
+				track.Priority = ONE_SHOT[name] and Enum.AnimationPriority.Action4 or Enum.AnimationPriority.Action
+				tracks[name] = track
+				pending[name] = nil
+			end
+		end
+		if next(pending) == nil then break end
+		task.wait(0.25 * attempt)
+	end
+end
+
+local function updateAnimations(inputVec, boost, speedFrac)
+	-- animVec: x = right, y = up, z = forward
+	-- All directions share the Forward track; the procedural body tilt/lean conveys direction.
+	animVec = animVec:Lerp(inputVec, 1 - math.exp(-10 * (1 / 60)))
+	local m = math.clamp(animVec.Magnitude, 0, 1)
+	local w = { Forward = m }
+	w.Boost = 0
+	if tracks.Boost then
+		w.Boost = w.Forward * boost
+		w.Forward -= w.Boost
+	end
+	w.Idle = 1 - m
+
+	local animSpeed = 0.85 + 0.55 * speedFrac
+	for name, track in pairs(tracks) do
+		if not ONE_SHOT[name] then
+			if not track.IsPlaying then track:Play(0.2, 0.001, 1) end
+			track:AdjustWeight(math.max(w[name] or 0, 0.001), 0.1)
+			if name ~= "Idle" then track:AdjustSpeed(animSpeed) end
+		end
+	end
+end
+
+local function stopFlightTracks()
+	for name, track in pairs(tracks) do
+		if not ONE_SHOT[name] then track:Stop(0.25) end
+	end
+end
+
+--// TRAIL ------------------------------------------------------------------------------------
+local function destroyTrails()
+	for _, o in ipairs(trailObjs) do if o then o:Destroy() end end
+	table.clear(trailObjs)
+end
+
+local function buildTrails()
+	destroyTrails()
+	if not root then return end
+	for _, side in ipairs({ -1, 1 }) do
+		local a0 = Instance.new("Attachment")
+		a0.Name = "FlightTrailA"
+		a0.Position = Vector3.new(side * 0.9, 0.6, 0.4)
+		a0.Parent = root
+		local a1 = Instance.new("Attachment")
+		a1.Name = "FlightTrailB"
+		a1.Position = Vector3.new(side * 0.9, -0.6, 0.4)
+		a1.Parent = root
+		local tr = Instance.new("Trail")
+		tr.Name = "FlightTrail"
+		tr.Attachment0, tr.Attachment1 = a0, a1
+		tr.Lifetime = 0.8
+		tr.MinLength = 0.05
+		tr.FaceCamera = true
+		tr.LightEmission = 0.9
+		tr.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.15), NumberSequenceKeypoint.new(1, 1),
+		})
+		tr.WidthScale = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(1, 0),
+		})
+		tr.Enabled = settings.Trail
+		tr.Parent = root
+		table.insert(trailObjs, a0); table.insert(trailObjs, a1); table.insert(trailObjs, tr)
+	end
+
+	-- wind streak particles while moving
+	local wa = Instance.new("Attachment")
+	wa.Name = "FlightWindAttachment"
+	wa.Parent = root
+	windEmitter = Instance.new("ParticleEmitter")
+	windEmitter.Name = "FlightWind"
+	windEmitter.Color = ColorSequence.new(Color3.fromRGB(220, 240, 255))
+	windEmitter.LightEmission = 0.7
+	windEmitter.Lifetime = NumberRange.new(0.2, 0.4)
+	windEmitter.Speed = NumberRange.new(2, 6)
+	windEmitter.SpreadAngle = Vector2.new(25, 25)
+	windEmitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.35), NumberSequenceKeypoint.new(1, 0),
+	})
+	windEmitter.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.35), NumberSequenceKeypoint.new(1, 1),
+	})
+	windEmitter.Rate = 0
+	windEmitter.Enabled = false
+	windEmitter.Parent = wa
+	table.insert(trailObjs, wa)
+	table.insert(trailObjs, windEmitter)
+	applyTrailColor()
+end
+
+function applyTrailColor()
+	local p = TRAIL_PALETTES[paletteIndex]
+	for _, o in ipairs(trailObjs) do
+		if o:IsA("Trail") then
+			if p.rainbow then
+				local h = (os.clock() * 0.25) % 1
+				o.Color = ColorSequence.new({
+					ColorSequenceKeypoint.new(0, Color3.fromHSV(h, 0.8, 1)),
+					ColorSequenceKeypoint.new(1, Color3.fromHSV((h + 0.3) % 1, 0.8, 1)),
+				})
+			else
+				o.Color = ColorSequence.new(p.a, p.b)
+			end
+		end
+	end
+end
+
+--// VFX --------------------------------------------------------------------------------------
+local function makeRing(pos, color, startSize, endSize, duration)
+	local ring = Instance.new("Part")
+	ring.Name = "FlightVFXRing"
+	ring.Anchored = true
+	ring.CanCollide = false
+	ring.CanQuery = false
+	ring.CanTouch = false
+	ring.CastShadow = false
+	ring.Shape = Enum.PartType.Cylinder
+	ring.Material = Enum.Material.Neon
+	ring.Color = color
+	ring.Transparency = 0.1
+	ring.Size = Vector3.new(0.4, startSize, startSize)
+	ring.CFrame = CFrame.new(pos) * CFrame.Angles(0, 0, math.rad(90))
+	ring.Parent = Workspace
+	TweenService:Create(ring, TweenInfo.new(duration, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+		Size = Vector3.new(0.4, endSize, endSize),
+		Transparency = 1,
+	}):Play()
+	task.delay(duration + 0.2, function() ring:Destroy() end)
+end
+
+local function makeBurst(pos, colorA, colorB, count, speed, size, life)
+	local p = Instance.new("Part")
+	p.Name = "FlightVFXBurst"
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CanTouch = false
+	p.CastShadow = false
+	p.Transparency = 1
+	p.Size = Vector3.new(1, 1, 1)
+	p.CFrame = CFrame.new(pos)
+	p.Parent = Workspace
+	local e = Instance.new("ParticleEmitter")
+	e.Color = ColorSequence.new(colorA, colorB or colorA)
+	e.LightEmission = 0.8
+	e.Lifetime = NumberRange.new(life * 0.4, life)
+	e.Speed = NumberRange.new(speed * 0.3, speed)
+	e.SpreadAngle = Vector2.new(180, 180)
+	e.Rate = 0
+	e.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, size), NumberSequenceKeypoint.new(1, 0),
+	})
+	e.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.15), NumberSequenceKeypoint.new(1, 1),
+	})
+	e.Parent = p
+	e:Emit(count)
+	task.delay(life + 1, function() p:Destroy() end)
+end
+
+local function takeoffFX()
+	if not settings.FX or not root then return end
+	local pos = root.Position
+	makeBurst(pos, C.cyan, C.violet, 42, 16, 1.4, 0.6)
+	makeRing(pos - Vector3.new(0, 2.4, 0), C.cyan, 2, 18, 0.55)
+end
+
+local function landingFX()
+	if not settings.FX or not root then return end
+	local pos = root.Position - Vector3.new(0, 2.6, 0)
+	makeBurst(pos, Color3.fromRGB(210, 190, 160), Color3.fromRGB(150, 130, 110), 36, 12, 2.2, 0.7)
+	makeRing(pos, C.violet, 1, 14, 0.5)
+end
+
+--// FLIGHT -----------------------------------------------------------------------------------
+function startFlight()
+	if flying or not (root and hum and hum.Health > 0) then return end
+	flying = true
+	vel = Vector3.new(0, 22, 0) -- little pop on takeoff
+	animVec = Vector3.zero
+	boostBlend = 0
+
+	hum.PlatformStand = true
+	hum.AutoRotate = false
+
+	att = Instance.new("Attachment")
+	att.Name = "FlightAttachment"
+	att.Parent = root
+
+	lv = Instance.new("LinearVelocity")
+	lv.Name = "FlightVelocity"
+	lv.Attachment0 = att
+	lv.RelativeTo = Enum.ActuatorRelativeTo.World
+	lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+	lv.MaxForce = math.huge
+	lv.VectorVelocity = vel
+	lv.Parent = root
+
+	align = Instance.new("AlignOrientation")
+	align.Name = "FlightOrientation"
+	align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	align.Attachment0 = att
+	align.RigidityEnabled = false
+	align.MaxTorque = math.huge
+	align.MaxAngularVelocity = math.huge
+	align.Responsiveness = 30
+	align.CFrame = root.CFrame.Rotation
+	align.Parent = root
+
+	buildTrails()
+	takeoffFX()
+	if tracks.Takeoff then tracks.Takeoff:Play(0.1) end
+	setFlyUI(true)
+end
+
+function stopFlight(silent)
+	if not flying then return end
+	flying = false
+
+	local canLand = hum and hum.Parent and root and root.Parent
+	local dist = canLand and groundDistance() or math.huge
+
+	if lv then lv:Destroy() lv = nil end
+	if align then align:Destroy() align = nil end
+	if att then att:Destroy() att = nil end
+	destroyTrails()
+	stopFlightTracks()
+
+	if canLand then
+		hum.PlatformStand = false
+		hum.AutoRotate = true
+		local pos = root.Position
+		root.CFrame = CFrame.lookAt(pos, pos + lastFlat)
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.AssemblyLinearVelocity = vel * 0.4
+		hum:ChangeState(Enum.HumanoidStateType.Freefall)
+		if dist < 14 then
+			landingFX()
+			if tracks.Land then tracks.Land:Play(0.1) end
+		end
+	end
+	vel = Vector3.zero
+	rolling, rollExtra = false, 0
+	setFlyUI(false)
+	if not silent then toast("Landed") end
+end
+
+function toggleFlight()
+	if flying then stopFlight() else startFlight() if flying then toast("Flight enabled") end end
+end
+
+function doDash()
+	if not flying then return end
+	local now = os.clock()
+	if now - lastDash < 0.9 then return end
+	lastDash = now
+	local cam = Workspace.CurrentCamera
+	vel += cam.CFrame.LookVector * settings.Speed * 2.2
+	fovOffset += 14
+end
+
+function doRoll()
+	if not flying or rolling then return end
+	rolling, rollT = true, 0
+	rollDir = (animVec.X < -0.1) and -1 or 1
+end
+
+local function getVertical()
+	if UserInputService:GetFocusedTextBox() then return 0 end
+	local v = 0
+	if anyKeyDown(KEYS.Up) or touchUp
+		or UserInputService:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonA) then
+		v += 1
+	end
+	if anyKeyDown(KEYS.Down) or touchDown
+		or UserInputService:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonB) then
+		v -= 1
+	end
+	return v
+end
+
+local function isBoosting()
+	if UserInputService:GetFocusedTextBox() then return false end
+	return anyKeyDown(KEYS.Boost) or touchBoost
+		or UserInputService:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonR2)
+end
+
+-- Returns: horizontal intensity 0..1 (for UI) 
+local function flightStep(dt)
+	local cam = Workspace.CurrentCamera
+	local camCF = cam.CFrame
+	local look, right = camCF.LookVector, camCF.RightVector
+
+	local flat = Vector3.new(look.X, 0, look.Z)
+	if flat.Magnitude < 0.01 then
+		local u = camCF.UpVector
+		flat = Vector3.new(u.X, 0, u.Z)
+		if flat.Magnitude < 0.01 then flat = Vector3.zAxis end
+	end
+	flat = flat.Unit
+	lastFlat = flat
+	local flatRight = flat:Cross(Vector3.yAxis)
+
+	-- planar input (Humanoid.MoveDirection covers keyboard, gamepad stick and mobile thumbstick)
+	local md = hum.MoveDirection
+	local fwdIn, rgtIn = md:Dot(flat), md:Dot(flatRight)
+	if md.Magnitude < 0.01 and not UserInputService:GetFocusedTextBox() then
+		local f = (UserInputService:IsKeyDown(Enum.KeyCode.W) and 1 or 0) - (UserInputService:IsKeyDown(Enum.KeyCode.S) and 1 or 0)
+		local r = (UserInputService:IsKeyDown(Enum.KeyCode.D) and 1 or 0) - (UserInputService:IsKeyDown(Enum.KeyCode.A) and 1 or 0)
+		local v = Vector2.new(r, f)
+		if v.Magnitude > 1 then v = v.Unit end
+		fwdIn, rgtIn = v.Y, v.X
+	end
+	local upIn = getVertical()
+
+	local inputVec = Vector3.new(rgtIn, upIn, fwdIn)
+	if inputVec.Magnitude > 1 then inputVec = inputVec.Unit end
+	local mag = inputVec.Magnitude
+
+	-- omnidirectional: forward follows the camera's full 3D look
+	local worldDir = look * inputVec.Z + right * inputVec.X + Vector3.yAxis * inputVec.Y
+	if worldDir.Magnitude > 1 then worldDir = worldDir.Unit end
+
+	local boosting = isBoosting() and mag > 0.05
+	boostBlend += ((boosting and 1 or 0) - boostBlend) * (1 - math.exp(-6 * dt))
+	local targetSpeed = settings.Speed * (1 + (settings.BoostMult - 1) * boostBlend)
+
+	vel = vel:Lerp(worldDir * targetSpeed, 1 - math.exp(-settings.Smoothing * dt))
+
+	-- gentle hover bob when idle
+	local bob = Vector3.zero
+	if settings.Hover then
+		local idle = 1 - math.clamp(mag * 2, 0, 1)
+		bob = Vector3.new(0, math.sin(os.clock() * 2.2) * 1.4 * idle, 0)
+	end
+	lv.VectorVelocity = vel + bob
+
+	-- orientation: face camera yaw, lean into motion
+	local yawCF = CFrame.lookAt(Vector3.zero, flat)
+	local localVel = yawCF:VectorToObjectSpace(vel)
+	local ref = math.max(settings.Speed, 1)
+	local fFrac = math.clamp(-localVel.Z / ref, -1.5, 1.5)
+	local sFrac = math.clamp(localVel.X / ref, -1.5, 1.5)
+	local uFrac = math.clamp(vel.Y / ref, -1, 1)
+	local lean = math.rad(settings.Lean)
+	-- sideways motion leans the body; vertical motion pitches it fully toward the direction of travel
+	local pitch = -fFrac * lean + uFrac * (math.pi / 2)
+	local roll = -sFrac * lean * 0.8
+
+	if rolling then
+		rollT += dt / 0.7
+		if rollT >= 1 then
+			rolling, rollExtra = false, 0
+		else
+			rollExtra = -TweenService:GetValue(rollT, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut) * math.pi * 2 * rollDir
+		end
+	end
+	align.CFrame = yawCF * CFrame.Angles(pitch, 0, roll + rollExtra)
+
+	-- auto-land
+	if settings.AutoLand and upIn < 0 and groundDistance() < 4.6 then
+		stopFlight()
+		return mag
+	end
+
+	local speedFrac = math.clamp(vel.Magnitude / (settings.Speed * settings.BoostMult), 0, 1)
+	updateAnimations(inputVec, boostBlend, speedFrac)
+	return mag
+end
+
+--// CHARACTER --------------------------------------------------------------------------------
+local origWalk, origJump = 16, 50
+
+local function bindCharacter(c)
+	if flying then stopFlight(true) end
+	char = c
+	hum = c:WaitForChild("Humanoid")
+	root = c:WaitForChild("HumanoidRootPart")
+	animator = hum:WaitForChild("Animator", 5) or hum:FindFirstChildOfClass("Animator")
+	if not animator then
+		animator = Instance.new("Animator")
+		animator.Parent = hum
+	end
+	table.clear(noclipCache)
+	origWalk, origJump = hum.WalkSpeed, hum.JumpPower
+	loadAnimations()
+	if overrides.WalkSpeed and settings.WalkSpeed then hum.WalkSpeed = settings.WalkSpeed end
+	if overrides.JumpPower and settings.JumpPower then
+		hum.UseJumpPower = true
+		hum.JumpPower = settings.JumpPower
+	end
+	hum.Died:Connect(function() stopFlight(true) end)
+end
+
+--// GUI --------------------------------------------------------------------------------------
+local function corner(inst, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = inst
+	return c
+end
+
+local function stroke(inst, color, thick, trans)
+	local s = Instance.new("UIStroke")
+	s.Color = color
+	s.Thickness = thick or 1
+	s.Transparency = trans or 0
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = inst
+	return s
+end
+
+local function gradient(inst, c1, c2, rot)
+	local g = Instance.new("UIGradient")
+	g.Color = ColorSequence.new(c1, c2)
+	g.Rotation = rot or 0
+	g.Parent = inst
+	return g
+end
+
+local function label(parent, text, size, font, color, xAlign)
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Text = text
+	l.TextSize = size
+	l.Font = font
+	l.TextColor3 = color
+	l.TextXAlignment = xAlign or Enum.TextXAlignment.Left
+	l.Parent = parent
+	return l
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "SkybornFlightHub"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 10
+gui.IgnoreGuiInset = false
+pcall(function() gui.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets end)
+pcall(function() gui.SafeAreaCompatibility = Enum.SafeAreaCompatibility.None end)
+gui.Parent = playerGui
+
+-- edge-to-edge speed lines live in their own gui (no insets, never interactive)
+local fxGui = Instance.new("ScreenGui")
+fxGui.Name = "SkybornFx"
+fxGui.ResetOnSpawn = false
+fxGui.DisplayOrder = 5
+fxGui.IgnoreGuiInset = true
+pcall(function() fxGui.ScreenInsets = Enum.ScreenInsets.None end)
+pcall(function() fxGui.SafeAreaCompatibility = Enum.SafeAreaCompatibility.None end)
+fxGui.Parent = playerGui
+
+local fxHolder = Instance.new("Frame")
+fxHolder.BackgroundTransparency = 1
+fxHolder.Size = UDim2.fromScale(1, 1)
+fxHolder.ClipsDescendants = true
+fxHolder.Active = false
+fxHolder.Parent = fxGui
+
+local speedLines = {}
+for i = 1, 14 do
+	local l = Instance.new("Frame")
+	l.AnchorPoint = Vector2.new(0.5, 0.5)
+	l.Position = UDim2.fromScale(0.5, 0.5)
+	l.Size = UDim2.new(1.2, 0, 0, 3)
+	l.BackgroundColor3 = Color3.new(1, 1, 1)
+	l.BackgroundTransparency = 1
+	l.BorderSizePixel = 0
+	l.Rotation = (i / 14) * 180
+	l.Active = false
+	local g = Instance.new("UIGradient")
+	g.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.3, 1),
+		NumberSequenceKeypoint.new(0.7, 1), NumberSequenceKeypoint.new(1, 0),
+	})
+	g.Parent = l
+	l.Parent = fxHolder
+	speedLines[i] = l
+end
+
+-- toast
+local toastLabel = Instance.new("TextLabel")
+toastLabel.AnchorPoint = Vector2.new(0.5, 0)
+toastLabel.Position = UDim2.new(0.5, 0, 0, 14)
+toastLabel.AutomaticSize = Enum.AutomaticSize.XY
+toastLabel.BackgroundColor3 = C.card
+toastLabel.BackgroundTransparency = 1
+toastLabel.TextTransparency = 1
+toastLabel.Font = Enum.Font.BuilderSansBold
+toastLabel.TextSize = 16
+toastLabel.TextColor3 = C.text
+toastLabel.Text = ""
+toastLabel.Active = false
+toastLabel.Parent = gui
+corner(toastLabel, 14)
+local toastPad = Instance.new("UIPadding")
+toastPad.PaddingLeft, toastPad.PaddingRight = UDim.new(0, 16), UDim.new(0, 16)
+toastPad.PaddingTop, toastPad.PaddingBottom = UDim.new(0, 8), UDim.new(0, 8)
+toastPad.Parent = toastLabel
+local toastStroke = stroke(toastLabel, C.cyan, 1.5, 1)
+local toastToken = 0
+
+function toast(msg)
+	toastToken += 1
+	local my = toastToken
+	toastLabel.Text = msg
+	TweenService:Create(toastLabel, TWEEN_FAST, { BackgroundTransparency = 0.1, TextTransparency = 0 }):Play()
+	TweenService:Create(toastStroke, TWEEN_FAST, { Transparency = 0.2 }):Play()
+	task.delay(1.6, function()
+		if my ~= toastToken then return end
+		TweenService:Create(toastLabel, TWEEN_MED, { BackgroundTransparency = 1, TextTransparency = 1 }):Play()
+		TweenService:Create(toastStroke, TWEEN_MED, { Transparency = 1 }):Play()
+	end)
+end
+
+-- dragging --------------------------------------------------------------------------------
+local function makeDraggable(handle, target, onClick)
+	local dragging, startMouse, startPos, moved = false, Vector3.zero, Vector2.zero, 0
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, moved = true, 0
+			startMouse = input.Position
+			startPos = Vector2.new(target.Position.X.Offset, target.Position.Y.Offset)
+			local conn
+			conn = input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					conn:Disconnect()
+					if onClick and moved < 8 then onClick() end
+				end
+			end)
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - startMouse
+			moved = math.max(moved, Vector2.new(d.X, d.Y).Magnitude)
+			local vp, sz = gui.AbsoluteSize, target.AbsoluteSize
+			local x = math.clamp(startPos.X + d.X, 0, math.max(vp.X - sz.X, 0))
+			local y = math.clamp(startPos.Y + d.Y, 0, math.max(vp.Y - sz.Y, 0))
+			target.Position = UDim2.fromOffset(x, y)
+		end
+	end)
+end
+
+-- orb (open/close, draggable) --------------------------------------------------------------
+local orb = Instance.new("TextButton")
+orb.Name = "Orb"
+orb.Size = UDim2.fromOffset(56, 56)
+orb.Position = UDim2.fromOffset(14, 14)
+orb.Text = "✈"
+orb.TextSize = 26
+orb.Font = Enum.Font.BuilderSansExtraBold
+orb.TextColor3 = Color3.new(1, 1, 1)
+orb.BackgroundColor3 = Color3.new(1, 1, 1)
+orb.AutoButtonColor = false
+orb.Parent = gui
+corner(orb, 28)
+local orbGrad = gradient(orb, C.cyan, C.violet, 45)
+local orbStroke = stroke(orb, Color3.new(1, 1, 1), 2, 0.35)
+local orbScale = Instance.new("UIScale")
+orbScale.Parent = orb
+
+orb.MouseEnter:Connect(function() TweenService:Create(orbScale, TWEEN_FAST, { Scale = 1.08 }):Play() end)
+orb.MouseLeave:Connect(function() TweenService:Create(orbScale, TWEEN_FAST, { Scale = 1 }):Play() end)
+
+-- panel -----------------------------------------------------------------------------------
+local holder = Instance.new("Frame")
+holder.Name = "PanelHolder"
+holder.BackgroundTransparency = 1
+holder.Size = UDim2.fromOffset(PANEL_W, PANEL_H)
+holder.Position = UDim2.fromOffset(14, 78)
+holder.Parent = gui
+local deviceScale = Instance.new("UIScale")
+deviceScale.Parent = holder
+
+local panel = Instance.new("CanvasGroup")
+panel.Name = "Panel"
+panel.AnchorPoint = Vector2.new(0.5, 0.5)
+panel.Position = UDim2.fromScale(0.5, 0.5)
+panel.Size = UDim2.fromScale(1, 1)
+panel.BackgroundColor3 = C.bg
+panel.BackgroundTransparency = 0.04
+panel.GroupTransparency = 1
+panel.Parent = holder
+corner(panel, 18)
+local panelStroke = stroke(panel, Color3.new(1, 1, 1), 2, 0.1)
+local strokeGrad = Instance.new("UIGradient")
+strokeGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, C.cyan), ColorSequenceKeypoint.new(0.5, C.violet), ColorSequenceKeypoint.new(1, C.pink),
+})
+strokeGrad.Parent = panelStroke
+local popScale = Instance.new("UIScale")
+popScale.Scale = 0.92
+popScale.Parent = panel
+
+-- header
+local header = Instance.new("Frame")
+header.Name = "Header"
+header.Size = UDim2.new(1, 0, 0, 56)
+header.BackgroundColor3 = C.card
+header.BackgroundTransparency = 0.3
+header.BorderSizePixel = 0
+header.Active = true
+header.Parent = panel
+local title = label(header, "SKYBORNE", 22, Enum.Font.BuilderSansExtraBold, Color3.new(1, 1, 1))
+title.Position = UDim2.fromOffset(16, 6)
+title.Size = UDim2.new(1, -70, 0, 26)
+gradient(title, C.cyan, C.pink, 0)
+local statusLabel = label(header, "GROUNDED", 12, Enum.Font.BuilderSansBold, C.sub)
+statusLabel.Position = UDim2.fromOffset(32, 32)
+statusLabel.Size = UDim2.new(1, -90, 0, 16)
+local statusDot = Instance.new("Frame")
+statusDot.Position = UDim2.fromOffset(18, 36)
+statusDot.Size = UDim2.fromOffset(9, 9)
+statusDot.BackgroundColor3 = C.off
+statusDot.BorderSizePixel = 0
+statusDot.Parent = header
+corner(statusDot, 5)
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.AnchorPoint = Vector2.new(1, 0.5)
+closeBtn.Position = UDim2.new(1, -12, 0.5, 0)
+closeBtn.Size = UDim2.fromOffset(34, 34)
+closeBtn.BackgroundColor3 = C.card2
+closeBtn.Text = "✕"
+closeBtn.TextSize = 16
+closeBtn.Font = Enum.Font.BuilderSansBold
+closeBtn.TextColor3 = C.text
+closeBtn.AutoButtonColor = true
+closeBtn.Parent = header
+corner(closeBtn, 10)
+
+-- body
+local body = Instance.new("ScrollingFrame")
+body.Name = "Body"
+body.Position = UDim2.fromOffset(0, 56)
+body.Size = UDim2.new(1, 0, 1, -56)
+body.BackgroundTransparency = 1
+body.BorderSizePixel = 0
+body.ScrollBarThickness = 4
+body.ScrollBarImageColor3 = C.violet
+body.CanvasSize = UDim2.new()
+body.AutomaticCanvasSize = Enum.AutomaticSize.Y
+body.Parent = panel
+local list = Instance.new("UIListLayout")
+list.Padding = UDim.new(0, 8)
+list.SortOrder = Enum.SortOrder.LayoutOrder
+list.Parent = body
+local bodyPad = Instance.new("UIPadding")
+bodyPad.PaddingLeft, bodyPad.PaddingRight = UDim.new(0, 12), UDim.new(0, 12)
+bodyPad.PaddingTop, bodyPad.PaddingBottom = UDim.new(0, 12), UDim.new(0, 14)
+bodyPad.Parent = body
+
+local order = 0
+local function nextOrder() order += 1 return order end
+local resetters = {}
+
+local function addSection(text)
+	local l = label(body, text, 13, Enum.Font.BuilderSansExtraBold, C.cyan)
+	l.Size = UDim2.new(1, 0, 0, 20)
+	l.LayoutOrder = nextOrder()
+	return l
+end
+
+-- fly button
+local flyBtn = Instance.new("TextButton")
+flyBtn.Size = UDim2.new(1, 0, 0, 52)
+flyBtn.LayoutOrder = nextOrder()
+flyBtn.BackgroundColor3 = Color3.new(1, 1, 1)
+flyBtn.Text = "TAKE OFF  [F]"
+flyBtn.TextSize = 20
+flyBtn.Font = Enum.Font.BuilderSansExtraBold
+flyBtn.TextColor3 = Color3.new(1, 1, 1)
+flyBtn.AutoButtonColor = false
+flyBtn.Parent = body
+corner(flyBtn, 14)
+local flyGrad = gradient(flyBtn, C.cyan, C.violet, 20)
+local flyBtnScale = Instance.new("UIScale")
+flyBtnScale.Parent = flyBtn
+flyBtn.MouseButton1Down:Connect(function() TweenService:Create(flyBtnScale, TWEEN_FAST, { Scale = 0.97 }):Play() end)
+flyBtn.InputEnded:Connect(function() TweenService:Create(flyBtnScale, TWEEN_FAST, { Scale = 1 }):Play() end)
+flyBtn.Activated:Connect(function() toggleFlight() end)
+
+-- stats
+local statsCard = Instance.new("Frame")
+statsCard.Size = UDim2.new(1, 0, 0, 52)
+statsCard.LayoutOrder = nextOrder()
+statsCard.BackgroundColor3 = C.card
+statsCard.Parent = body
+corner(statsCard, 12)
+local function statBlock(xScale, caption)
+	local v = label(statsCard, "0", 20, Enum.Font.BuilderSansExtraBold, C.text, Enum.TextXAlignment.Center)
+	v.Position = UDim2.new(xScale, 0, 0, 5)
+	v.Size = UDim2.new(0.5, 0, 0, 24)
+	local c = label(statsCard, caption, 12, Enum.Font.BuilderSansMedium, C.sub, Enum.TextXAlignment.Center)
+	c.Position = UDim2.new(xScale, 0, 0, 29)
+	c.Size = UDim2.new(0.5, 0, 0, 16)
+	return v
+end
+local speedStat = statBlock(0, "SPEED  (studs/s)")
+local altStat = statBlock(0.5, "ALTITUDE")
+
+-- slider
+local function addSlider(text, min, max, default, step, onChange, suffix)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 52)
+	row.LayoutOrder = nextOrder()
+	row.BackgroundColor3 = C.card
+	row.Parent = body
+	corner(row, 12)
+	local name = label(row, text, 14, Enum.Font.BuilderSansBold, C.text)
+	name.Position = UDim2.fromOffset(12, 6)
+	name.Size = UDim2.new(0.6, 0, 0, 18)
+	local valueLabel = label(row, "", 14, Enum.Font.BuilderSansBold, C.cyan, Enum.TextXAlignment.Right)
+	valueLabel.Position = UDim2.new(0.5, 0, 0, 6)
+	valueLabel.Size = UDim2.new(0.5, -12, 0, 18)
+
+	local hit = Instance.new("Frame")
+	hit.Position = UDim2.fromOffset(12, 26)
+	hit.Size = UDim2.new(1, -24, 0, 22)
+	hit.BackgroundTransparency = 1
+	hit.Active = true
+	hit.Parent = row
+	local track = Instance.new("Frame")
+	track.AnchorPoint = Vector2.new(0, 0.5)
+	track.Position = UDim2.fromScale(0, 0.5)
+	track.Size = UDim2.new(1, 0, 0, 8)
+	track.BackgroundColor3 = C.off
+	track.Parent = hit
+	corner(track, 4)
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.fromScale(0, 1)
+	fill.BackgroundColor3 = Color3.new(1, 1, 1)
+	fill.Parent = track
+	corner(fill, 4)
+	gradient(fill, C.cyan, C.violet, 0)
+	local knob = Instance.new("Frame")
+	knob.AnchorPoint = Vector2.new(0.5, 0.5)
+	knob.Size = UDim2.fromOffset(16, 16)
+	knob.BackgroundColor3 = Color3.new(1, 1, 1)
+	knob.Parent = track
+	corner(knob, 8)
+
+	local value = default
+	local function set(v, fire)
+		v = math.clamp(math.floor(v / step + 0.5) * step, min, max)
+		value = v
+		local a = (v - min) / (max - min)
+		fill.Size = UDim2.fromScale(a, 1)
+		knob.Position = UDim2.fromScale(a, 0.5)
+		valueLabel.Text = (step < 1 and string.format("%.1f", v) or string.format("%d", v)) .. (suffix or "")
+		if fire then onChange(v) end
+	end
+	set(default, false)
+
+	local sliding = false
+	local function fromX(x)
+		local a = math.clamp((x - hit.AbsolutePosition.X) / math.max(hit.AbsoluteSize.X, 1), 0, 1)
+		set(min + a * (max - min), true)
+	end
+	hit.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			sliding = true
+			body.ScrollingEnabled = false
+			fromX(input.Position.X)
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			fromX(input.Position.X)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if sliding and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			sliding = false
+			body.ScrollingEnabled = true
+		end
+	end)
+	table.insert(resetters, function() set(default, true) end)
+	return { Set = set, Get = function() return value end }
+end
+
+-- toggle
+local function addToggle(text, default, onChange)
+	local row = Instance.new("TextButton")
+	row.Size = UDim2.new(1, 0, 0, 40)
+	row.LayoutOrder = nextOrder()
+	row.BackgroundColor3 = C.card
+	row.Text = ""
+	row.AutoButtonColor = false
+	row.Parent = body
+	corner(row, 12)
+	local name = label(row, text, 14, Enum.Font.BuilderSansBold, C.text)
+	name.Position = UDim2.fromOffset(12, 0)
+	name.Size = UDim2.new(1, -70, 1, 0)
+	local pill = Instance.new("Frame")
+	pill.AnchorPoint = Vector2.new(1, 0.5)
+	pill.Position = UDim2.new(1, -12, 0.5, 0)
+	pill.Size = UDim2.fromOffset(44, 22)
+	pill.BackgroundColor3 = C.off
+	pill.Parent = row
+	corner(pill, 11)
+	local knob = Instance.new("Frame")
+	knob.AnchorPoint = Vector2.new(0, 0.5)
+	knob.Size = UDim2.fromOffset(16, 16)
+	knob.Position = UDim2.new(0, 3, 0.5, 0)
+	knob.BackgroundColor3 = Color3.new(1, 1, 1)
+	knob.Parent = pill
+	corner(knob, 8)
+
+	local state = default
+	local function set(v, fire, instant)
+		state = v
+		local info = instant and TweenInfo.new(0) or TWEEN_FAST
+		TweenService:Create(pill, info, { BackgroundColor3 = v and C.cyan or C.off }):Play()
+		TweenService:Create(knob, info, { Position = v and UDim2.new(0, 25, 0.5, 0) or UDim2.new(0, 3, 0.5, 0) }):Play()
+		if fire then onChange(v) end
+	end
+	set(default, false, true)
+	row.Activated:Connect(function() set(not state, true) end)
+	table.insert(resetters, function() set(default, true) end)
+	return { Set = set }
+end
+
+local function addButtonRow(defs)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 42)
+	row.LayoutOrder = nextOrder()
+	row.BackgroundTransparency = 1
+	row.Parent = body
+	local layout = Instance.new("UIListLayout")
+	layout.FillDirection = Enum.FillDirection.Horizontal
+	layout.Padding = UDim.new(0, 8)
+	layout.Parent = row
+	for _, d in ipairs(defs) do
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1 / #defs, -8 * (#defs - 1) / #defs, 1, 0)
+		b.BackgroundColor3 = Color3.new(1, 1, 1)
+		b.Text = d.text
+		b.TextSize = 15
+		b.Font = Enum.Font.BuilderSansExtraBold
+		b.TextColor3 = Color3.new(1, 1, 1)
+		b.AutoButtonColor = true
+		b.Parent = row
+		corner(b, 12)
+		gradient(b, d.c1, d.c2, 25)
+		b.Activated:Connect(d.fn)
+	end
+end
+
+-- keybinds ----------------------------------------------------------------------------------
+local function keyName(k)
+	local ok, s = pcall(function() return UserInputService:GetStringForKeyCode(k) end)
+	if ok and s and s ~= "" then return s end
+	return k.Name
+end
+
+local KEY_ACTIONS = {
+	{ id = "Flight", label = "Toggle flight",   get = function() return { KEYS.Flight } end, set = function(k) KEYS.Flight = k end },
+	{ id = "Gui",    label = "Open / close hub", get = function() return { KEYS.Gui } end,    set = function(k) KEYS.Gui = k end },
+	{ id = "Dash",   label = "Dash",             get = function() return { KEYS.Dash } end,   set = function(k) KEYS.Dash = k end },
+	{ id = "Roll",   label = "Barrel roll",      get = function() return { KEYS.Roll } end,   set = function(k) KEYS.Roll = k end },
+	{ id = "Up",     label = "Ascend",           get = function() return KEYS.Up end,         set = function(k) KEYS.Up = { k } end },
+	{ id = "Down",   label = "Descend",          get = function() return KEYS.Down end,       set = function(k) KEYS.Down = { k } end },
+	{ id = "Boost",  label = "Boost",            get = function() return KEYS.Boost end,      set = function(k) KEYS.Boost = { k } end },
+}
+
+local bindLabels = {}
+local listening = nil
+
+local function actionKeyText(a)
+	local names = {}
+	for _, k in ipairs(a.get()) do table.insert(names, keyName(k)) end
+	return table.concat(names, " / ")
+end
+
+local hint -- forward-declared: the label is created later in the panel
+
+local function refreshBindLabels()
+	for _, a in ipairs(KEY_ACTIONS) do
+		local lbl = bindLabels[a.id]
+		if lbl then
+			lbl.Text = (listening == a.id) and "PRESS A KEY…" or actionKeyText(a)
+			lbl.TextColor3 = (listening == a.id) and C.pink or C.cyan
+		end
+	end
+	if hint then
+		hint.Text = keyName(KEYS.Flight) .. " fly  ·  " .. keyName(KEYS.Gui) .. " hide hub  ·  "
+			.. keyName(KEYS.Up[1]) .. " / " .. keyName(KEYS.Down[1]) .. " up & down  ·  "
+			.. keyName(KEYS.Boost[1]) .. " boost\n"
+			.. "Look where you want to go and push forward — you fly toward the camera."
+	end
+end
+
+local function addKeybindRow(a)
+	local row = Instance.new("TextButton")
+	row.Size = UDim2.new(1, 0, 0, 36)
+	row.LayoutOrder = nextOrder()
+	row.BackgroundColor3 = C.card
+	row.Text = ""
+	row.AutoButtonColor = false
+	row.Parent = body
+	corner(row, 10)
+	local name = label(row, a.label, 13, Enum.Font.BuilderSansBold, C.text)
+	name.Position = UDim2.fromOffset(12, 0)
+	name.Size = UDim2.new(0.55, 0, 1, 0)
+	local kb = label(row, "", 13, Enum.Font.BuilderSansExtraBold, C.cyan, Enum.TextXAlignment.Right)
+	kb.Position = UDim2.new(0.55, 0, 0, 0)
+	kb.Size = UDim2.new(0.45, -12, 1, 0)
+	bindLabels[a.id] = kb
+	row.Activated:Connect(function()
+		listening = (listening == a.id) and nil or a.id
+		refreshBindLabels()
+	end)
+end
+
+-- capture new keybinds; rejects keys already used by another action
+UserInputService.InputBegan:Connect(function(input)
+	if not listening then return end
+	local k = input.KeyCode
+	if k == Enum.KeyCode.Unknown then return end
+	if k == Enum.KeyCode.Escape then
+		listening = nil
+		refreshBindLabels()
+		return
+	end
+	for _, other in ipairs(KEY_ACTIONS) do
+		if other.id ~= listening then
+			for _, existing in ipairs(other.get()) do
+				if existing == k then
+					toast("Already bound to " .. string.lower(other.label))
+					listening = nil
+					refreshBindLabels()
+					return
+				end
+			end
+		end
+	end
+	for _, a in ipairs(KEY_ACTIONS) do
+		if a.id == listening then a.set(k) end
+	end
+	toast("Bound to " .. keyName(k))
+	listening = nil
+	refreshBindLabels()
+end)
+
+--// build the panel content
+addSection("FLIGHT")
+addSlider("Speed", 10, 300, DEFAULTS.Speed, 5, function(v) settings.Speed = v end)
+addSlider("Boost multiplier", 1, 6, DEFAULTS.BoostMult, 0.1, function(v) settings.BoostMult = v end, "x")
+addSlider("Smoothness", 1, 20, DEFAULTS.Smoothing, 1, function(v) settings.Smoothing = v end)
+addSlider("Body tilt", 0, 60, DEFAULTS.Lean, 1, function(v) settings.Lean = v end, "°")
+addToggle("Hover bob when idle", DEFAULTS.Hover, function(v) settings.Hover = v end)
+addToggle("Auto-land (hold down near ground)", DEFAULTS.AutoLand, function(v) settings.AutoLand = v end)
+addButtonRow({
+	{ text = "BARREL ROLL  [R]", c1 = C.violet, c2 = C.pink, fn = function() doRoll() end },
+	{ text = "DASH  [E]", c1 = C.cyan, c2 = C.violet, fn = function() doDash() end },
+})
+
+addSection("KEYBINDS")
+for _, a in ipairs(KEY_ACTIONS) do addKeybindRow(a) end
+refreshBindLabels()
+
+addSection("EFFECTS")
+addToggle("Wing trails", DEFAULTS.Trail, function(v)
+	settings.Trail = v
+	for _, o in ipairs(trailObjs) do if o:IsA("Trail") then o.Enabled = v end end
+end)
+addToggle("Speed lines", DEFAULTS.SpeedLines, function(v) settings.SpeedLines = v end)
+addToggle("Speed FOV kick", DEFAULTS.SpeedFov, function(v) settings.SpeedFov = v end)
+addToggle("Takeoff / landing VFX", DEFAULTS.FX, function(v) settings.FX = v end)
+addSlider("Field of view", 40, 120, math.floor(baseFOV + 0.5), 1, function(v)
+	baseFOV = v
+	local cam = Workspace.CurrentCamera
+	if cam then cam.FieldOfView = v + fovOffset end
+end)
+
+-- palette swatches
+local palRow = Instance.new("Frame")
+palRow.Size = UDim2.new(1, 0, 0, 52)
+palRow.LayoutOrder = nextOrder()
+palRow.BackgroundColor3 = C.card
+palRow.Parent = body
+corner(palRow, 12)
+local palLabel = label(palRow, "Trail color", 14, Enum.Font.BuilderSansBold, C.text)
+palLabel.Position = UDim2.fromOffset(12, 4)
+palLabel.Size = UDim2.new(1, -24, 0, 18)
+local swatchHolder = Instance.new("Frame")
+swatchHolder.Position = UDim2.fromOffset(12, 24)
+swatchHolder.Size = UDim2.new(1, -24, 0, 24)
+swatchHolder.BackgroundTransparency = 1
+swatchHolder.Parent = palRow
+local swLayout = Instance.new("UIListLayout")
+swLayout.FillDirection = Enum.FillDirection.Horizontal
+swLayout.Padding = UDim.new(0, 8)
+swLayout.Parent = swatchHolder
+local swatchStrokes = {}
+for i, p in ipairs(TRAIL_PALETTES) do
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.fromOffset(34, 24)
+	b.Text = ""
+	b.BackgroundColor3 = Color3.new(1, 1, 1)
+	b.AutoButtonColor = false
+	b.Parent = swatchHolder
+	corner(b, 8)
+	if p.rainbow then
+		local g = Instance.new("UIGradient")
+		g.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromHSV(0, 0.8, 1)), ColorSequenceKeypoint.new(0.33, Color3.fromHSV(0.33, 0.8, 1)),
+			ColorSequenceKeypoint.new(0.66, Color3.fromHSV(0.66, 0.8, 1)), ColorSequenceKeypoint.new(1, Color3.fromHSV(0.95, 0.8, 1)),
+		})
+		g.Parent = b
+	else
+		gradient(b, p.a, p.b, 0)
+	end
+	local s = stroke(b, Color3.new(1, 1, 1), 2, i == 1 and 0 or 1)
+	swatchStrokes[i] = s
+	b.Activated:Connect(function()
+		paletteIndex = i
+		for j, st in ipairs(swatchStrokes) do st.Transparency = (j == i) and 0 or 1 end
+		applyTrailColor()
+	end)
+end
+
+addSection("EXTRAS")
+addToggle("Noclip", DEFAULTS.Noclip, function(v)
+	settings.Noclip = v
+	if not v then
+		for part, orig in pairs(noclipCache) do
+			if part.Parent then part.CanCollide = orig end
+		end
+		table.clear(noclipCache)
+	end
+end)
+addToggle("Infinite jump", DEFAULTS.InfJump, function(v) settings.InfJump = v end)
+local wsSlider = addSlider("Walk speed", 0, 200, 16, 1, function(v)
+	overrides.WalkSpeed, settings.WalkSpeed = true, v
+	if hum then hum.WalkSpeed = v end
+end)
+local jpSlider = addSlider("Jump power", 0, 300, 50, 5, function(v)
+	overrides.JumpPower, settings.JumpPower = true, v
+	if hum then
+		hum.UseJumpPower = true
+		hum.JumpPower = v
+	end
+end)
+addButtonRow({
+	{
+		text = "RESET ALL", c1 = C.off, c2 = C.card2, fn = function()
+			for _, r in ipairs(resetters) do r() end
+			overrides.WalkSpeed, overrides.JumpPower = false, false
+			if hum then hum.WalkSpeed, hum.JumpPower = origWalk, origJump end
+			wsSlider.Set(origWalk, false)
+			jpSlider.Set(origJump, false)
+			toast("Settings reset")
+		end,
+	},
+})
+
+hint = label(body, "", 12, Enum.Font.BuilderSansMedium, C.sub)
+hint.Size = UDim2.new(1, 0, 0, 0)
+hint.AutomaticSize = Enum.AutomaticSize.Y
+hint.TextWrapped = true
+hint.LayoutOrder = nextOrder()
+refreshBindLabels()
+
+-- layout / scale ----------------------------------------------------------------------------
+local function updateLayout()
+	local vp = gui.AbsoluteSize
+	local s = math.clamp(vp.Y / 900, 0.95, 1.15)
+	deviceScale.Scale = s
+	local w = math.min(PANEL_W, (vp.X - 16) / s)
+	local h = math.min(PANEL_H, (vp.Y - 90) / s)
+	holder.Size = UDim2.fromOffset(w, h)
+	local px = math.clamp(holder.Position.X.Offset, 0, math.max(vp.X - w * s, 0))
+	local py = math.clamp(holder.Position.Y.Offset, 0, math.max(vp.Y - h * s, 0))
+	holder.Position = UDim2.fromOffset(px, py)
+end
+gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(updateLayout)
+updateLayout()
+
+-- open / close with intent-safe tween ---------------------------------------------------------
+local panelOpen = true
+function setPanelOpen(open)
+	panelOpen = open
+	if open then holder.Visible = true end
+	TweenService:Create(panel, TWEEN_MED, { GroupTransparency = open and 0 or 1 }):Play()
+	local t = TweenService:Create(popScale, TWEEN_MED, { Scale = open and 1 or 0.92 })
+	t:Play()
+	if not open then
+		t.Completed:Connect(function(state)
+			if state == Enum.PlaybackState.Completed and not panelOpen then holder.Visible = false end
+		end)
+	end
+end
+
+closeBtn.Activated:Connect(function() setPanelOpen(false) end)
+makeDraggable(header, holder, nil)
+makeDraggable(orb, orb, function() setPanelOpen(not panelOpen) end)
+setPanelOpen(true)
+
+-- flight UI state ------------------------------------------------------------------------------
+function setFlyUI(on)
+	flyBtn.Text = (on and "LAND" or "TAKE OFF") .. "  [" .. keyName(KEYS.Flight) .. "]"
+	flyGrad.Color = on and ColorSequence.new(C.pink, C.violet) or ColorSequence.new(C.cyan, C.violet)
+	statusLabel.Text = on and "AIRBORNE" or "GROUNDED"
+	statusLabel.TextColor3 = on and C.cyan or C.sub
+	TweenService:Create(statusDot, TWEEN_FAST, { BackgroundColor3 = on and C.cyan or C.off }):Play()
+	orbGrad.Color = on and ColorSequence.new(C.pink, C.violet) or ColorSequence.new(C.cyan, C.violet)
+end
+
+-- mobile controls ---------------------------------------------------------------------------------
+if UserInputService.TouchEnabled then
+	local bar = Instance.new("Frame")
+	bar.Name = "MobileBar"
+	bar.AnchorPoint = Vector2.new(1, 0.5)
+	bar.Position = UDim2.new(1, -14, 0.5, 0)
+	bar.Size = UDim2.fromOffset(52, 4 * 52 + 3 * 8)
+	bar.BackgroundTransparency = 1
+	bar.Parent = gui
+	local bl = Instance.new("UIListLayout")
+	bl.Padding = UDim.new(0, 8)
+	bl.Parent = bar
+	local function mobileBtn(text, c1, c2)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(52, 52)
+		b.BackgroundColor3 = Color3.new(1, 1, 1)
+		b.Text = text
+		b.TextSize = 22
+		b.Font = Enum.Font.BuilderSansExtraBold
+		b.TextColor3 = Color3.new(1, 1, 1)
+		b.AutoButtonColor = false
+		b.Parent = bar
+		corner(b, 26)
+		gradient(b, c1, c2, 45)
+		stroke(b, Color3.new(1, 1, 1), 1.5, 0.4)
+		return b
+	end
+	local function hold(b, setter)
+		b.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then setter(true) end
+		end)
+		b.InputEnded:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then setter(false) end
+		end)
+	end
+	local up = mobileBtn("▲", C.cyan, C.violet)
+	local down = mobileBtn("▼", C.violet, C.pink)
+	local boost = mobileBtn("⚡", C.pink, C.violet)
+	local fly = mobileBtn("✈", C.cyan, C.pink)
+	hold(up, function(v) touchUp = v end)
+	hold(down, function(v) touchDown = v end)
+	boost.Activated:Connect(function()
+		touchBoost = not touchBoost
+		boost.TextTransparency = touchBoost and 0 or 0.4
+	end)
+	fly.Activated:Connect(function() toggleFlight() end)
+end
+
+--// INPUT ------------------------------------------------------------------------------------------
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	local k = input.KeyCode
+	if listening then return end
+	if k == KEYS.Flight or k == Enum.KeyCode.ButtonY then
+		toggleFlight()
+	elseif k == KEYS.Gui then
+		setPanelOpen(not panelOpen)
+	elseif k == KEYS.Dash then
+		doDash()
+	elseif k == KEYS.Roll then
+		doRoll()
+	end
+end)
+
+UserInputService.JumpRequest:Connect(function()
+	if settings.InfJump and not flying and hum and hum.Health > 0 then
+		hum:ChangeState(Enum.HumanoidStateType.Jumping)
+	end
+end)
+
+--// MAIN LOOP ---------------------------------------------------------------------------------------
+local lineTimer, uiTimer, gradRot = 0, 0, 0
+
+RunService.RenderStepped:Connect(function(dt)
+	local cam = Workspace.CurrentCamera
+
+	if flying then
+		if root and root.Parent and hum and hum.Parent and hum.Health > 0 and lv and align then
+			flightStep(dt)
+		else
+			stopFlight(true)
+		end
+	end
+
+	-- trail rainbow
+	if flying and TRAIL_PALETTES[paletteIndex].rainbow then applyTrailColor() end
+
+	-- FOV
+	local speed = vel.Magnitude
+	local target = 0
+	if flying and settings.SpeedFov then
+		target = math.clamp(speed / math.max(settings.Speed * settings.BoostMult, 1), 0, 1) * 18
+	end
+	if fovOffset > target then
+		fovOffset += (target - fovOffset) * (1 - math.exp(-5 * dt))
+	else
+		fovOffset += (target - fovOffset) * (1 - math.exp(-8 * dt))
+	end
+	if cam and (flying or math.abs(fovOffset) > 0.05) then
+		cam.FieldOfView = baseFOV + fovOffset
+	end
+
+	-- speed lines
+	local intensity = 0
+	if flying and settings.SpeedLines then
+		intensity = math.clamp((speed - settings.Speed * 0.9) / (settings.Speed * 0.9), 0, 1)
+	end
+	lineTimer += dt
+	local reshuffle = lineTimer > 0.07
+	if reshuffle then lineTimer = 0 end
+	for _, l in ipairs(speedLines) do
+		l.BackgroundTransparency = 1 - intensity * 0.6
+		if reshuffle and intensity > 0.01 then
+			l.Rotation = math.random() * 180
+			l.Size = UDim2.new(1.2, 0, 0, math.random(2, 5))
+			l.Position = UDim2.new(0.5, math.random(-60, 60), 0.5, math.random(-60, 60))
+		end
+	end
+
+	-- wind streak particles scale with speed
+	if windEmitter and windEmitter.Parent then
+		local frac = flying and math.clamp((speed - 10) / math.max(settings.Speed, 1), 0, 1) or 0
+		windEmitter.Enabled = settings.FX and frac > 0.01
+		windEmitter.Rate = frac * 90
+	end
+
+	-- animated gradient border + orb pulse (skipped with reduced motion)
+	if not reducedMotion then
+		gradRot = (gradRot + dt * 40) % 360
+		if holder.Visible then strokeGrad.Rotation = gradRot end
+		orbStroke.Transparency = flying and (0.25 + 0.3 * math.sin(os.clock() * 4)) or 0.35
+	end
+
+	-- readouts
+	uiTimer += dt
+	if uiTimer > 0.1 and holder.Visible then
+		uiTimer = 0
+		speedStat.Text = string.format("%d", speed)
+		altStat.Text = root and string.format("%d", root.Position.Y) or "0"
+	end
+end)
+
+RunService.Stepped:Connect(function()
+	if settings.Noclip and char then
+		for _, p in ipairs(char:GetDescendants()) do
+			if p:IsA("BasePart") and p.CanCollide then
+				if noclipCache[p] == nil then noclipCache[p] = true end
+				p.CanCollide = false
+			end
+		end
+	end
+end)
+
+--// BOOT --------------------------------------------------------------------------------------------
+player.CharacterAdded:Connect(bindCharacter)
+if player.Character then task.spawn(bindCharacter, player.Character) end
